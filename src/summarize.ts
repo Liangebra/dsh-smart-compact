@@ -8,11 +8,13 @@
 
 import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
+import { countTokens } from './tokens.ts'
 import { extractEventText } from './messages.ts'
 import { buildSummaryPrompt } from './prompt.ts'
 import { shadowedSeqsOf } from './region.ts'
 
 export interface SummarizeRangeOptions {
+  readonly contextWindow?: number
   readonly prompt: string
   readonly maxTokens: number
   readonly provider: string
@@ -40,8 +42,12 @@ export async function summarizeRange(
     if (event === undefined) continue
     parts.push(`[${event.type} seq ${seq}]\n${extractEventText(event)}`)
   }
+  const prompt = buildSummaryPrompt(options.prompt, parts.join('\n\n'))
+  const room = (options.contextWindow ?? Infinity) - countTokens(prompt) - 128
+  const maxTokens = Math.min(options.maxTokens, Math.floor(room * 0.75))
+  if (!(maxTokens > 0)) throw new Error('summary input exceeds model budget')
   const messages = [createUserMessage({
-    content: [{ type: 'text', text: buildSummaryPrompt(options.prompt, parts.join('\n\n')) }],
+    content: [{ type: 'text', text: prompt }],
     source: { kind: 'user' },
   })]
   let text = ''
@@ -50,9 +56,12 @@ export async function summarizeRange(
     provider: options.provider,
     model: options.model,
     messages,
-    maxTokens: options.maxTokens,
+    maxTokens,
     signal: options.signal,
   })) {
+    if (chunk.type === 'finish' && chunk.reason.kind !== 'stop') {
+      throw new Error('incomplete summary: ' + chunk.reason.kind)
+    }
     if (chunk.type === 'text-delta') current += chunk.text
     else if (chunk.type === 'block-end' && chunk.block.type === 'text') {
       text += chunk.block.text

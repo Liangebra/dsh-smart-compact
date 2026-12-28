@@ -24,15 +24,23 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - run: npm pack --dry-run
+      - name: Stage a scoped distribution without changing GitHub installs
+        run: |
+          npm pkg set name=@liangebra/dsh-smart-compact
+          sed -i "s|name: dsh-smart-compact|name: '@liangebra/dsh-smart-compact'|" cordis.patch.yml
+          npm pack --dry-run
       - name: Publish exact checked-in version
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          if [ -z "$NODE_AUTH_TOKEN" ] && ! npm view @liangebra/dsh-smart-compact version > /dev/null 2>&1; then
+            echo "::warning::No NPM_TOKEN or existing scoped package for trusted publishing"
+            exit 0
+          fi
           spec=$(node -p "require('./package.json').name + '@' + require('./package.json').version")
           if npm view "$spec" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
             echo "$spec already exists; refusing to overwrite."
             exit 0
           fi
-          npm publish --access public
+          npm publish --access public --tag next
           npm view "$spec" version --registry=https://registry.npmjs.org

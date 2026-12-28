@@ -8,7 +8,7 @@
  * @module dsh-smart-compact/dcp
  */
 
-import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
+import { type Session } from '@deepseek-ai/dsh-session'
 import { extractText } from './messages.ts'
 import { resolveSurfaceRange } from './region.ts'
 
@@ -46,19 +46,24 @@ function toolCallsOf(session: Session, seq: number): CallInfo[] {
   return out
 }
 
-/** The tool/result seq matching a callId (callId lives on message.source.callId). */
-function resultSeqFor(session: Session, callId: string, afterSeq: number): number | undefined {
-  const nodes = session.surface.nodes
-  const index = nodes.indexOf(SessionSeq(afterSeq))
-  if (index < 0) return undefined
-  for (const seq of nodes.slice(index + 1)) {
-    const event = session.snapshotEvents()[seq]
+// Match each result to a single pending call in surface order, including after replay.
+function pairs(session: Session): Map<CallInfo, number> {
+  const pending = new Map<string, CallInfo>()
+  const result = new Map<CallInfo, number>()
+  const events = session.snapshotEvents()
+  for (const seq of session.surface.nodes) {
+    for (const call of toolCallsOf(session, seq)) pending.set(call.callId, call)
+    const event = events[seq]
     if (event?.type !== 'tool/result') continue
-    const message = (event.data as { message?: { callId?: string; source?: { callId?: string } } }).message
-    const candidate = message?.callId ?? message?.source?.callId
-    if (candidate === callId) return seq
+    const message = event.data.message
+    const id = message.toolCallId
+    const call = pending.get(id)
+    if (call) {
+      result.set(call, seq)
+      pending.delete(id)
+    }
   }
-  return undefined
+  return result
 }
 
 /** Whether a tool/result event carries an error marker. */
@@ -66,9 +71,8 @@ function isErrored(session: Session, seq: number): boolean {
   const event = session.snapshotEvents()[seq]
   if (event?.type !== 'tool/result') return false
   const data = event.data as { isError?: boolean; message?: { content?: unknown } }
-  if (data.isError === true || (data.message as { isError?: boolean } | undefined)?.isError === true) return true
-  const text = extractText(data.message?.content).toLowerCase()
-  return /error|failed|exception|traceback|exit code|stderr/i.test(text)
+  // Successful shell output can contain 'error', stderr, or a stack trace.
+  return data.isError === true || (data.message as { isError?: boolean })?.isError === true
 }
 
 /** Turn number of a surface event (0 when unknown). */
@@ -95,26 +99,25 @@ export function latestTurn(session: Session): number {
  */
 export function dedupSuggestions(session: Session): DcpSuggestion[] {
   const groups = new Map<string, CallInfo[]>()
-  for (const seq of session.surface.nodes) {
-    for (const call of toolCallsOf(session, seq)) {
-      const key = `${call.name}\u0000${call.args}`
-      const list = groups.get(key) ?? []
-      list.push(call)
-      groups.set(key, list)
-    }
+  const results = pairs(session)
+  for (const call of results.keys()) {
+    const key = JSON.stringify([call.name, call.args])
+    const list = groups.get(key) ?? []
+    list.push(call)
+    groups.set(key, list)
   }
   const out: DcpSuggestion[] = []
   for (const calls of groups.values()) {
     if (calls.length < 2) continue
     // Keep the newest; suggest each older one.
     const newest = calls[calls.length - 1]!
-    const newestResult = resultSeqFor(session, newest.callId, newest.seq)
+    const newestResult = results.get(newest)
     if (newestResult === undefined || isErrored(session, newestResult)) continue
     const newestText = extractText((session.snapshotEvents()[newestResult]?.data as { message?: { content?: unknown } })?.message?.content)
     if (!newestText) continue
     for (const call of calls) {
       if (call === newest) continue
-      const resultSeq = resultSeqFor(session, call.callId, call.seq)
+      const resultSeq = results.get(call)
       if (resultSeq === undefined || isErrored(session, resultSeq)) continue
       const oldText = extractText((session.snapshotEvents()[resultSeq]?.data as { message?: { content?: unknown } })?.message?.content)
       if (oldText !== newestText) continue
@@ -143,23 +146,9 @@ export function purgeSuggestions(session: Session, turns: number): DcpSuggestion
   if (turns <= 0) return []
   const current = latestTurn(session)
   const out: DcpSuggestion[] = []
-  for (const seq of session.surface.nodes) {
-    const event = session.snapshotEvents()[seq]
-    if (event?.type !== 'tool/result') continue
-    if (current - turnOf(session, seq) < turns) continue
-    if (!isErrored(session, seq)) continue
-    const message = (event.data as { message?: { callId?: string; source?: { callId?: string } } }).message
-    const callId = message?.callId ?? message?.source?.callId
-    if (callId === undefined) continue
-    // Find the assistant call before this result.
-    let callSeq: number | undefined
-    for (const node of session.surface.nodes) {
-      if (node === seq) break
-      for (const call of toolCallsOf(session, node)) {
-        if (call.callId === callId) callSeq = node
-      }
-    }
-    if (callSeq === undefined) continue
+  for (const [call, seq] of pairs(session)) {
+    if (current - turnOf(session, seq) < turns || !isErrored(session, seq)) continue
+    const callSeq = call.seq
     try {
       const { start, end } = resolveSurfaceRange(session, callSeq, seq)
       out.push({
@@ -173,4 +162,11 @@ export function purgeSuggestions(session: Session, turns: number): DcpSuggestion
     }
   }
   return out
+}
+
+// Filter both the nudge and the tool report against the same retention policy.
+export function allowedSuggestions(session: Session, ranges: readonly {start:number; end:number}[], items: DcpSuggestion[]) {
+  const positions = new Map<number,number>(session.surface.nodes.map((seq,i) => [seq,i]))
+  return items.filter(item => ranges.some(r =>
+    positions.get(r.start)! <= positions.get(item.start)! && positions.get(item.end)! <= positions.get(r.end)!))
 }

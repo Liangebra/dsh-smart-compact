@@ -17,7 +17,7 @@ import {
 } from './region.ts'
 import { countTokens } from './tokens.ts'
 import { extractEventText } from './messages.ts'
-import { dedupSuggestions, purgeSuggestions } from './dcp.ts'
+import { allowedSuggestions, dedupSuggestions, purgeSuggestions } from './dcp.ts'
 
 /** The minimal agent surface the tools read (session + route options). */
 export interface SessionAgent {
@@ -125,10 +125,10 @@ export function makeTools(env: CompressEnv): ToolDefinition[] {
         protectedToolNames: env.config.protectedTools,
         protectUserMessages: env.config.protectUserMessages,
       })
-      const suggestions = [
+      const suggestions = allowedSuggestions(session, ranges, [
         ...(env.config.dedupEnabled ? dedupSuggestions(session) : []),
         ...purgeSuggestions(session, env.config.purgeErroredTurns),
-      ]
+      ])
       const blocks = rebuildBlockLedger(session.snapshotEvents())
       const lines: string[] = [
         `context usage: ${Math.round(ratio * 100)}% (threshold ${Math.round(env.config.thresholdRatio * 100)}%, mandatory ${Math.round(env.config.mandatoryRatio * 100)}%)`,

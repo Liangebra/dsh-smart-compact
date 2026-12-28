@@ -36,47 +36,58 @@ log on demand (`rebuildBlockLedger`), so a crash, restart, or resumed session
 always sees a consistent picture.
 
 
-## Upstream compatibility
+## 0.4.0-rc.1 · DeepSeek Harness
 
-This release targets DSH `0.2.3-alpha.2` and Node.js 24+. The exact published DSH packages are pinned in the manifest and lockfile. CI installs the checked-in dependency graph, type-checks, tests, builds, and checks the package contents. Compatibility with later releases and real-provider end-to-end sessions is not yet established. The npm bundle targets base-backed profiles; the manual mount example below is an alternative. See the [upstream compaction reference](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/compaction/compaction-basic).
+[GitHub downloads / 发行附件](https://github.com/Liangebra/dsh-smart-compact/releases/tag/v0.4.0-rc.1)
 
-## Install (TUI / CLI profiles)
+Do not install the unscoped npm name. It belongs to another repository. Use the matching GitHub archive and its .sha256 sidecar. Both 0.4 variants have the same internal package name. Install only one per profile. Remove previous manual overrides and duplicate backends before switching.
 
-Once the npm version is published, install into the **same profile as your existing TUI**:
+请使用 GitHub 附件，npm 同名包属于另一仓库。先备份 profile，停止对应宿主，移除旧插件和手工添加的重复后端，再选择一个匹配的包。保留原生 /compact 命令。升级后重启并新建会话，旧会话可能保留旧预设。
 
-```bash
-dsh plugin --profile tui add dsh-smart-compact@0.2.1
-dsh --profile tui
+| DSH | Archive / 发行包 | Scope / 验证范围 |
+|---|---|---|
+| 0.4.0-rc.1 | dsh-smart-compact-0.4.0-rc.1.tgz | Headless and base profiles. CLI installation and config. TUI frontend not included. |
+| 0.4.0-rc.1 | dsh-smart-compact-web-0.4.0-rc.1.tgz | Web profile, separate smart-compact preset derived from Standard. Select it explicitly. 原有五个预设不变。 |
+| 0.3.0-rc.5 | dsh-smart-compact-0.3.0-rc.5.tgz | Base only. Dedicated request-error adapter, type checks and session tests. |
+| 0.2.3-alpha.2 | 0.2.1 source at 9e7ecaa | Historical fallback only. |
+
+Desktop requires its own bundled CLI and a matching Web preset loader. Third-party gateways require the plugin on the server profile. No GUI, third-party terminal or real provider certification. 桌面端和第三方终端未实机验证。不要用 npm 版 CLI 修改官方 desktop profile。
+
+### Install / 安装
+
+```sh
+# From the download directory, with the corresponding checksum file
+sha256sum -c dsh-smart-compact-0.4.0-rc.1.tgz.sha256
+dsh plugin --profile headless add "$PWD/dsh-smart-compact-0.4.0-rc.1.tgz"
+dsh --profile headless --dump-config
+
+# Web only / 安装后新建会话，选择 smart-compact
+sha256sum -c dsh-smart-compact-web-0.4.0-rc.1.tgz.sha256
+dsh plugin --profile web add "$PWD/dsh-smart-compact-web-0.4.0-rc.1.tgz"
+dsh web
 ```
 
-If your TUI uses a different profile name (for example `dsh-tui` or `pi-tui`), substitute it in both commands. The package declares a DSH bundle that disables the base `compaction-basic` row and mounts `compaction-smart`; it does not install a terminal frontend. `/compact` continues to use the active compaction backend. Set options by overriding the `compaction-smart` row in that profile's `cordis.patch.yml`.
+For a base TUI substitute its actual profile for headless. The bundle replaces the name on the compaction-basic row and preserves its enabled state. A preset-based TUI requires its own adapter. Keep the tarball accessible to pnpm.
 
-To uninstall, run `dsh plugin --profile tui remove dsh-smart-compact` and restart the profile. Do not manually mount a second backend in the same scope. This bundle targets base-backed profiles running DSH 0.2.3-alpha.2; independently isolated backends (such as some Web presets) need separate overrides.
+### Rollback / 回退
 
-## Mount
+Switch Web sessions back to Standard first. Remove the installed package and restart to restore the native provider. Web 先切回 Standard，然后卸载对应 profile 的插件。仅在旧宿主使用旧源码。
 
-One compaction backend per realm — disable the stock `compaction-basic` row
-and add this one to your composition (e.g. `~/.dsh/profiles/web/cordis.patch.yml`):
-
-```yaml
-- id: compaction-smart
-  name: 'dsh-smart-compact'
-  config:
-    thresholdRatio: 0.5
-    mandatoryRatio: 0.9
-    summarizationMaxTokens: 8192
-    preserveRecent: 5
-    dedupEnabled: true
-    purgeErroredTurns: 4
-    summaryPrompt: |
-      Write ONE dense technical summary of the content below.
-      Preserve exact paths, commands, error strings, identifiers,
-      decisions and pending work; discard spent detail.
-      {content}
+```sh
+dsh plugin --profile web remove dsh-smart-compact
+# or / 或
+dsh plugin --profile headless remove dsh-smart-compact
+# Old host only, build from the immutable source
+git clone https://github.com/Liangebra/dsh-smart-compact.git
+cd dsh-smart-compact
+git checkout 9e7ecaaae1271cbbf0659db577b80c470ac35efa
+npm ci && npm run build && npm pack
+dsh plugin --profile tui add "$PWD/dsh-smart-compact-0.2.1.tgz"
 ```
 
-The package registers itself as `ctx.compaction`. Restart `dsh web` after a
-composition change (the web profile runs without HMR).
+### Changes / 更新
+
+Model-switch checks run before step admission. Summary requests reserve output space and reject truncated completions. DCP suggestions respect protected spans and explicit error flags. Overflow recovery uses request-finish on 0.4 and request-error on 0.3. Replay tests use native session data. 模型切换前核算目标预算，按工具边界截取可容纳的前缀，拒绝截断摘要。压缩仅追加事件，可从原始记录重建。默认保护最近用户消息、系统消息、检查点及指定任务工具。需要逐字保留全部用户消息时设置 protectUserMessages 为 true。
 
 ## Configuration
 
@@ -84,12 +95,12 @@ composition change (the web profile runs without HMR).
 |---|---|---|
 | `thresholdRatio` | `0.5` | Context-usage fraction where the advisory nudge appears (`agent/pre-step`); the model decides whether to use the `compress` tool. |
 | `headroomTokens` | `4096` | Additional input headroom after reserving the routed model's output budget. |
-| `mandatoryRatio` | `0.9` | At/above this the engine auto-compacts the largest compressible span once per turn. |
+| `mandatoryRatio` | `0.9` | At/above this the engine auto-compacts the oldest fitting compressible span once per turn. |
 | `summarizationMaxTokens` | `8192` | Generation cap for the direct `ctx.llm.stream` summary call . |
 | `preserveRecent` | `5` | Number of newest surface nodes protected from compression. |
 | `dedupEnabled` | `true` | Offer DCP-style dedup suggestions in `dcp_status`. |
 | `purgeErroredTurns` | `4` | Offer purge suggestions for errored calls at least N turns old; zero disables them. |
-| `protectedTools` | `[]` | Tool names whose call/result pairs are never compressed. |
+| `protectedTools` | `todo_write, task_update, update_plan` | Tool names whose call/result pairs are never compressed. |
 | `protectUserMessages` | `false` | Keep every user message verbatim (never compress them). |
 | `summaryPrompt` | built-in | Full prompt template; `{content}` is replaced with the span text. |
 | `modelContextLimit` | auto-probed | Explicit context window (tokens) that wins over model probing. |
@@ -102,11 +113,11 @@ composition change (the web profile runs without HMR).
   estimated total input usage crosses `thresholdRatio`. The system prompt section explains
   the `compress` tool (`range`/`message` modes) and points at `dcp_status`.
 - **Mandatory auto-compaction** — when usage reaches `mandatoryRatio` (or the
-  provider confirms `context-overflow`), the engine auto-compacts the largest
+  provider confirms `context-overflow`), the engine auto-compacts the oldest fitting
   compressible span with an engine-written summary. This is a **hard safety
   net**, gated once per turn for normal pressure; overflow recovery retries only after durable surface progress, at most once until a successful response or idle state.
 - **Model switching** — price the proposed routed request including its reserved output tokens, try up to three safe reductions, and reject a switch if the mandatory threshold cannot be met. Summaries use the last model that actually answered, when available.
-- **`/compact`** — engine-driven LLM summary of the largest compressible span,
+- **`/compact`** — engine-driven LLM summary of the oldest fitting compressible span,
   serialized against driver turns via `runMaintenance`; failures surface as
   classified `ManualCompactionError`s (`busy`, `cancelled`, `changed`,
   `summary`, `commit`).

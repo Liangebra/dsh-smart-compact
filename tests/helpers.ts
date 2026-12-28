@@ -1,9 +1,12 @@
 /**
  * Test helpers — detached sessions with realistic message logs via the public
- * `Session.create` API (no DSH runtime needed).
+ * `newSession` API (no DSH runtime needed).
  */
 
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { Context } from '@deepseek-ai/cordis'
+import { buildSessionHeader, SessionLogOffset, type SessionId } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage, type ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 
 /** Long enough to produce meaningful token counts. */
@@ -63,7 +66,7 @@ export function appendToolResult(session: Session, text: string, callId: string,
 
 /** A session with `count` alternating user/assistant text messages in one open turn. */
 export function buildTextSession(count: number): Session {
-  const session = Session.create('test-session' as SessionId)
+  const session = newSession('test-session' as SessionId)
   appendTurn(session, 1)
   for (let index = 0; index < count; index += 1) {
     if (index % 2 === 0) appendUser(session, longText('msg', index))
@@ -74,7 +77,7 @@ export function buildTextSession(count: number): Session {
 
 /** A session with one repeated tool call (dedup fixture) plus text around it. */
 export function buildToolSession(): Session {
-  const session = Session.create('tool-session' as SessionId)
+  const session = newSession('tool-session' as SessionId)
   appendTurn(session, 1)
   appendUser(session, 'run the check twice')
   appendToolCall(session, 'calling bash', 'call-1', 1, 1)
@@ -84,4 +87,15 @@ export function buildToolSession(): Session {
   appendToolResult(session, 'OUTPUT-NEW', 'call-2', 1, 5)
   appendUser(session, 'done')
   return session
+}
+
+export function newSession(id: SessionId, prior?: Session): Session {
+  const service = new MemorySessionDataService(new Context())
+  const data = service.replayDecodedLog({
+    header: prior?.header ?? buildSessionHeader(id),
+    events: prior?.snapshotEvents() ?? [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'shared-frozen',
+  })
+  return Session.fromData(data, { mode: prior ? 'restore' : 'create' })
 }

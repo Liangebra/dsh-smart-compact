@@ -42,7 +42,7 @@ export const DEFAULT_CONFIG: SmartCompactConfig = {
   preserveRecent: 5,
   dedupEnabled: true,
   purgeErroredTurns: 4,
-  protectedTools: [],
+  protectedTools: ['todo_write', 'task_update', 'update_plan'],
   protectUserMessages: false,
   autoTools: true,
   autoNudge: true,

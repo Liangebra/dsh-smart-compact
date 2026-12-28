@@ -60,7 +60,7 @@ import {
 } from './region.ts'
 import { countTokens } from './tokens.ts'
 import { extractEventText } from './messages.ts'
-import { dedupSuggestions, latestTurn, purgeSuggestions } from './dcp.ts'
+import { allowedSuggestions, dedupSuggestions, latestTurn, purgeSuggestions } from './dcp.ts'
 import { buildNudgeText } from './nudge.ts'
 import { makeTools } from './compress-tool.ts'
 
@@ -126,12 +126,20 @@ export class SmartCompactEngine extends CompactionEngine {
     }
 
     const systemPrompt = ctx.get('systemPrompt')
-    if (systemPrompt !== undefined) {
+    if (systemPrompt !== undefined && this.config.autoTools) {
       systemPrompt.section({ name: 'dsh-smart-compact', order: 200, text: SYSTEM_PROMPT_SECTION })
     }
 
     ctx.on('agent/pre-step', async (payload, next) => {
-        if (!payload.signal.aborted) {
+        const old = payload.agent.session.requestHeader()
+        const target = payload.modelSelection
+        if (old && target && !payload.signal.aborted &&
+            (old.config.provider !== target.provider || old.config.model !== target.model)) {
+          const config = { ...old.config, ...target }
+          if (old.adapterDefaults?.maxTokens) delete config.maxTokens
+          if (target.reasoningEffort === undefined) delete config.reasoningEffort
+          await this.checkSwitch(payload.agent, { ...old, config, adapterDefaults: undefined }, payload.signal)
+        } else if (!payload.signal.aborted) {
           try {
             await this.compactIfNeeded(payload.agent, 'pressure', payload.signal)
           } catch {
@@ -139,7 +147,7 @@ export class SmartCompactEngine extends CompactionEngine {
           }
         }
         const decision = await next()
-        if (!this.config.autoNudge || payload.signal.aborted || decision.kind === 'reject') return decision
+        if (!this.config.autoTools || !this.config.autoNudge || payload.signal.aborted || decision.kind === 'reject') return decision
         let ratio = 0
         try {
           ratio = await this.measureRatio(payload.agent)
@@ -154,10 +162,10 @@ export class SmartCompactEngine extends CompactionEngine {
         if (this.lastNudgeTurn.get(session) === turn) return decision
         this.lastNudgeTurn.set(session, turn)
         const ranges = buildCompressibleSeqRanges(session, this.rangeOpts())
-        const suggestions = [
+        const suggestions = allowedSuggestions(session, ranges, [
           ...(this.config.dedupEnabled ? dedupSuggestions(session) : []),
           ...purgeSuggestions(session, this.config.purgeErroredTurns),
-        ]
+        ])
         const message = createUserMessage({
           content: [{
             type: 'text',
@@ -180,15 +188,47 @@ export class SmartCompactEngine extends CompactionEngine {
       const previous = agent.session.requestHeader()
       if (signal.aborted || previous === undefined || !config.provider || !config.model
           || (previous.config.provider === config.provider && previous.config.model === config.model)) return config
-      const header = { ...previous, config }
+      await this.checkSwitch(agent, { ...previous, config }, signal)
+      return config
+    }, { prepend: true })
+
+    ctx.on('agent/status', ({ agent, status }) => {
+      if (status === 'idle') this.overflowRetried.delete(agent.session)
+    })
+    ctx.on('agent/request-finish', async ({ agent, reason, signal }, next) => {
+      const session = agent.session
+      const cut = reason.kind === 'max-tokens' && reason.maxTokens !== undefined
+      const overflow = (reason.kind === 'error' || reason.kind === 'aborted') &&
+        reason.failure.code === CONTEXT_WINDOW_EXCEEDED_CODE
+      if (reason.kind === 'stop' || reason.kind === 'tool-calls') this.overflowRetried.delete(session)
+      if ((!overflow && !cut) || signal.aborted || this.overflowRetried.has(session)) return next()
+      if (!buildCompressibleSeqRanges(session, this.rangeOpts()).length) return next()
+      this.overflowRetried.add(session)
+      const recover = async () => {
+        const generation = session.surface.replaceGeneration
+        try {
+          await this.compactIfNeeded(agent, 'context-overflow', signal)
+          return !signal.aborted && session.surface.replaceGeneration > generation
+        } catch { return false }
+      }
+      // A capped response must be discarded by the driver before replacing history.
+      if (cut) return { kind: 'retry', beforeResend: async () => { await recover() } }
+      if (await recover()) return { kind: 'retry' }
+      return next()
+    })
+  }
+
+  /** Reject an unsafe route before the driver admits the pending step. */
+  private async checkSwitch(agent: SessionAgent, header: EpochHeader, signal: AbortSignal): Promise<void> {
+      const { config } = header
       try {
         for (let attempt = 0; attempt < 3; attempt++) {
           signal.throwIfAborted()
-          if (await this.measureRatio(agent, header, true, signal) < this.config.mandatoryRatio) return config
+          if (await this.measureRatio(agent, header, true, signal) < this.config.mandatoryRatio) return
           if (await this.autoCompactOldest(agent, signal) === null) break
         }
         signal.throwIfAborted()
-        if (await this.measureRatio(agent, header, true, signal) < this.config.mandatoryRatio) return config
+        if (await this.measureRatio(agent, header, true, signal) < this.config.mandatoryRatio) return
         throw new Error('no safe reduction below the target model pressure threshold')
       } catch (error) {
         signal.throwIfAborted()
@@ -197,30 +237,8 @@ export class SmartCompactEngine extends CompactionEngine {
           'MODEL_SWITCH_COMPACTION_FAILED', { cause: error },
         )
       }
-    }, { prepend: true })
-
-    ctx.on('agent/status', ({ agent, status }) => {
-      if (status === 'idle') this.overflowRetried.delete(agent.session)
-    })
-    ctx.on('session/event', (session, event) => {
-      if (event.type === 'assistant/message') this.overflowRetried.delete(session)
-    })
-    ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
-      if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted
-          || this.overflowRetried.has(agent.session)) return next()
-      const generation = agent.session.surface.replaceGeneration
-      try {
-        await this.compactIfNeeded(agent, 'context-overflow', signal)
-      } catch {
-        // Retry only after a durable replacement, even if the final append failed.
-      }
-      if (signal.aborted || agent.session.surface.replaceGeneration <= generation) return next()
-      this.overflowRetried.add(agent.session)
-      return { kind: 'retry' }
-    })
   }
 
-  /** Effective context window for the committed route (explicit config wins). */
   async windowFor(agent: SessionAgent): Promise<number> {
     if (this.config.modelContextLimit !== undefined) return this.config.modelContextLimit
     const route = agent.session.requestHeader()?.config ?? agent.options
@@ -277,9 +295,11 @@ export class SmartCompactEngine extends CompactionEngine {
 
   /** Engine-written summary of one span using the configurable prompt. */
   private async engineSummarizeRange(agent: SessionAgent, start: number, end: number, route: { provider: string; model: string }, signal?: AbortSignal): Promise<string> {
+    const info = await this.engineCtx.get('llm')?.resolveModelInfo?.(route.provider, route.model, signal)
     return summarizeRange(this.llmOf(), agent.session, start, end, {
       prompt: this.config.summaryPrompt ?? DEFAULT_SUMMARY_PROMPT,
-      maxTokens: this.config.summarizationMaxTokens,
+      contextWindow: info?.context?.contextWindow,
+      maxTokens: Math.min(this.config.summarizationMaxTokens, info?.defaultMaxTokens ?? Infinity),
       ...route,
       signal,
     })
@@ -462,15 +482,42 @@ export class SmartCompactEngine extends CompactionEngine {
 
   /** The `compress` tool path: model-written summary lands a durable replace. */
   async modelCompressRange(agent: SessionAgent, start: number, end: number, summary: string): Promise<string> {
+    if (!summary.trim()) throw new Error("empty summary")
     const result = this.landWrittenRange(agent, start, end, summary.trim())
     return `  compressed seqs ${result.shadowedRange.start}..${result.shadowedRange.end} (~${result.shadowedTokenCount - countTokens(summary.trim())} net tokens saved)`
   }
 
-  /** Auto-compact the largest compressible span with an engine-written summary. */
+  // Limit the input before opening the transaction. Never split a tool exchange.
+  private async oldestSpan(agent: SessionAgent, signal: AbortSignal) {
+    const session = agent.session
+    const ranges = buildCompressibleSeqRanges(session, this.rangeOpts())
+    if (!ranges.length) return
+    const route = this.summaryRoute(agent)
+    const info = await this.engineCtx.get('llm')?.resolveModelInfo?.(route.provider, route.model, signal)
+    signal.throwIfAborted()
+    const limit = info?.context?.contextWindow ?? this.config.modelContextLimit ?? DEFAULT_WINDOW
+    const budget = Math.floor(limit * 0.75) - countTokens(this.config.summaryPrompt ?? DEFAULT_SUMMARY_PROMPT) - 128
+    const events = session.snapshotEvents()
+    for (const range of ranges) {
+      const nodes = shadowedSeqsOf(session, range.start, range.end)
+      let remaining = budget
+      let end: number | undefined
+      for (const seq of nodes) {
+        remaining -= countTokens(extractEventText(events[seq]!)) + 24
+        if (remaining < 0) break
+        end = seq
+      }
+      if (end === undefined) continue
+      const span = resolveSurfaceRange(session, range.start, end)
+      if (span.start === range.start && span.end === end) return span
+      if (span.start === range.start && nodes.indexOf(SessionSeq(span.end)) < nodes.indexOf(SessionSeq(end))) return span
+    }
+  }
+
+  /** Auto-compact the oldest fitting span with an engine-written summary. */
   private async autoCompactOldest(agent: SessionAgent, signal: AbortSignal): Promise<CompactionResult | null> {
-    const ranges = buildCompressibleSeqRanges(agent.session, this.rangeOpts())
-    if (ranges.length === 0) return null
-    const range = ranges[0]!
+    const range = await this.oldestSpan(agent, signal)
+    if (!range) return null
     try {
       return await this.summarizeAndLand(agent, range.start, range.end, signal)
     } catch {
@@ -506,7 +553,7 @@ export class SmartCompactEngine extends CompactionEngine {
     return result
   }
 
-  /** `/compact`: engine-driven LLM summary of the largest compressible span (original behavior). */
+  /** `/compact`: engine-driven LLM summary of the oldest fitting span (original behavior). */
   override async compactNow(
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
@@ -519,9 +566,8 @@ export class SmartCompactEngine extends CompactionEngine {
         maintenanceSignal = maintSignal
         signal.throwIfAborted()
         maintenanceSignal.throwIfAborted()
-        const ranges = buildCompressibleSeqRanges(agent.session, this.rangeOpts())
-        if (ranges.length === 0) return null
-        const range = ranges[0]!
+        const range = await this.oldestSpan(agent, maintenanceSignal)
+        if (!range) return null
         // L1: summarization and the durable bracket follow the agent-owned
         // maintenance signal, not the outer request signal.
         return this.summarizeAndLand(agent, range.start, range.end, maintenanceSignal, {

@@ -1,0 +1,74 @@
+name: Verified archive
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [package.json, .github/workflows/archive.yml]
+permissions:
+  contents: write
+concurrency: archive-${{ github.ref }}
+jobs:
+  archive:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: |
+          if test -f package-lock.json; then npm ci --ignore-scripts; fi
+          npm run typecheck --if-present
+          npm test
+          npm run build
+          pkg=$(npm pack --silent)
+          tar tzf "$pkg" | grep -Fx package/cordis.patch.yml
+          sha256sum "$pkg" > "$pkg.sha256"
+          echo "PKG=$pkg" >> "$GITHUB_ENV"
+      - name: Verify legacy build and produce Web preset
+        run: |
+          node scripts/rc3.mjs "$RUNNER_TEMP/legacy"
+          (cd "$RUNNER_TEMP/legacy" && npm ci --ignore-scripts && npm run typecheck && npm test && npm run build && npm pack)
+          cp "$RUNNER_TEMP/legacy/"*.tgz .
+          mkdir "$RUNNER_TEMP/web"
+          npm pack @deepseek-ai/dsh-web-app@0.4.0-rc.1 --pack-destination "$RUNNER_TEMP/web" --silent
+          tar xf "$RUNNER_TEMP/web/"*.tgz -C "$RUNNER_TEMP/web"
+          node scripts/web.mjs "$RUNNER_TEMP/web/package"
+          for file in dsh-smart-compact*.tgz; do sha256sum "$file" > "$file.sha256"; done
+      - name: Profile smoke
+        run: |
+          npm install -g --ignore-scripts pnpm@11.29.1 @deepseek-ai/dsh@0.4.0-rc.1
+          export DSH_HOME="$RUNNER_TEMP/profiles-test"
+          name=$(node -p "require('./package.json').name")
+          profile=web
+          if test "$name" = dsh-smart-compact; then profile=headless; fi
+          dsh plugin --profile "$profile" add "$PWD/$PKG"
+          dsh --profile "$profile" --dump-config > "$RUNNER_TEMP/dump"
+          grep -F "name: $name" "$RUNNER_TEMP/dump"
+          dsh --profile headless --help
+          dsh plugin --profile "$profile" remove "$name"
+          dsh plugin --profile web add "$PWD"/dsh-smart-compact-web-*.tgz
+          dsh --profile web --dump-config > "$RUNNER_TEMP/web-dump"
+          grep -F 'id: preset-smart-compact' "$RUNNER_TEMP/web-dump"
+          dsh web --help
+          dsh plugin --profile web remove "$name"
+      - name: Publish only new tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v$(node -p "require('./package.json').version")
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then exit 1; fi
+          flags=()
+          if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file RELEASE.md "${flags[@]}" dsh-smart-compact*.tgz dsh-smart-compact*.tgz.sha256
+          mkdir "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          for path in "$GITHUB_WORKSPACE"/dsh-smart-compact*.tgz{,.sha256}; do
+            file=$(basename "$path")
+            curl --retry 4 --retry-all-errors -fsSLO "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$file"
+          done
+          sha256sum -c *.tgz.sha256
+          cmp "$PKG" "$GITHUB_WORKSPACE/$PKG"

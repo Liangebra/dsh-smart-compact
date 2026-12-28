@@ -5,7 +5,7 @@ import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, createSystemMessage } from '@deepseek-ai/dsh-llm'
 import { SmartCompactEngine } from '../src/index.ts'
 import { beginCompaction, abortCompaction, buildCompressibleSeqRanges, rebuildBlockLedger } from '../src/region.ts'
-import { buildTextSession, appendToolCall, appendToolResult } from './helpers.ts'
+import { newSession, buildTextSession, appendToolCall, appendToolResult } from './helpers.ts'
 
 function fakeLlm(text: string): { stream: () => AsyncIterable<unknown> } {
   return {
@@ -365,15 +365,15 @@ test('lifecycle: overflow requests retry only after durable progress and at most
   ctx.provide('tokenMeter', fakeMeter(1000))
   engineWith(ctx)
   const session = buildTextSession(10)
-  const payload = { agent: agentOf(session), failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE },
+  const payload = { agent: agentOf(session), reason: { kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE } },
     signal: new AbortController().signal }
   const fallback = async () => ({ kind: 'fail' as const })
   let delegated = 0
   const next = async () => { delegated++; return fallback() }
-  const first = await ctx.waterfall('agent/request-error', payload as never, next as never)
+  const first = await ctx.waterfall('agent/request-finish', payload as never, next as never)
   assert.deepEqual(first, { kind: 'retry' })
   assert.equal(rebuildBlockLedger(session.snapshotEvents()).length, 1)
-  await ctx.waterfall('agent/request-error', payload as never, next as never)
+  await ctx.waterfall('agent/request-finish', payload as never, next as never)
   assert.equal(delegated, 1)
 })
 
@@ -489,4 +489,50 @@ test('safety: a failed checkpoint append does not leave a phantom ledger block o
   assert.equal(session.snapshotEvents().filter(event => event.type === 'compaction/end').length, 1)
   const bracket = beginCompaction(session)
   abortCompaction(session, bracket)
+})
+
+test('independent sessions with the same id compact concurrently and replay from native events', async () => {
+  const ctx = new Context()
+  ctx.provide('llm', fakeLlm('CHECKPOINT'))
+  const engine = engineWith(ctx)
+  await Promise.all([buildTextSession(240), buildTextSession(32)].map(async session => {
+    const original = session.snapshotEvents().slice()
+    const range = buildCompressibleSeqRanges(session, { preserveRecent: 5 })[0]!
+    await engine.modelCompressRange(agentOf(session), range.start, range.end, 'CHECKPOINT')
+    const replay = newSession(session.id, session)
+    assert.deepEqual(replay.surface.nodes, session.surface.nodes)
+    assert.deepEqual(replay.snapshotEvents().slice(0, original.length), original)
+    assert.equal(rebuildBlockLedger(replay.snapshotEvents()).length, 1)
+  }))
+})
+
+test('a truncated summary cannot replace history', async () => {
+  const ctx = new Context()
+  ctx.provide('llm', { async *stream() {
+    yield {type:'text-delta',index:0,text:'PARTIAL'}
+    yield {type:'finish',reason:{kind:'max-tokens'}}
+  } })
+  const session = buildTextSession(10)
+  const before = [...session.surface.nodes]
+  const engine = engineWith(ctx)
+  assert.equal(await engine.compactIfNeeded(agentOf(session), 'context-overflow', new AbortController().signal), null)
+  assert.deepEqual(session.surface.nodes, before)
+  assert.equal(session.snapshotEvents().at(-1)?.type, 'compaction/end')
+})
+
+test('long history selects a bounded prefix and respects the summary model output cap', async () => {
+  const ctx = new Context()
+  let cap = 0
+  ctx.provide('llm', {
+    resolveModelInfo: async () => ({context:{contextWindow:12000},defaultMaxTokens:750}),
+    async *stream(opts:{maxTokens:number}) {
+      cap = opts.maxTokens
+      yield {type:'text-delta',index:0,text:'SUMMARY'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    },
+  })
+  const session=buildTextSession(120)
+  const result=await engineWith(ctx).compactIfNeeded(agentOf(session),'context-overflow',new AbortController().signal)
+  assert.ok(result && result.shadowedSeqs.length < 115)
+  assert.equal(cap,750)
 })
