@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [package.json, .github/workflows/archive.yml]
+    paths: [package.json, cordis.patch.yml, .github/workflows/archive.yml]
 permissions:
   contents: write
 concurrency: archive-${{ github.ref }}
@@ -47,6 +47,8 @@ jobs:
           dsh plugin --profile "$profile" add "$PWD/$PKG"
           dsh --profile "$profile" --dump-config > "$RUNNER_TEMP/dump"
           grep -F "name: $name" "$RUNNER_TEMP/dump"
+          grep -A2 "id: compaction-basic" "$RUNNER_TEMP/dump" | grep -F "disabled: true"
+          grep -F "id: command-compact" "$RUNNER_TEMP/dump"
           dsh --profile headless --help
           dsh plugin --profile "$profile" remove "$name"
           dsh plugin --profile web add "$PWD"/dsh-smart-compact-web-*.tgz

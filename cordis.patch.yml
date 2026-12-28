@@ -1,9 +1,12 @@
-# Keep the row's disabled state on hosts that isolate their presets.
+# Replace the base profile compaction backend without replacing the TUI itself.
 - id: compaction-basic
-  name: dsh-smart-compact
-  inject: [llm, tokenMeter, tools, systemPrompt]
-  config:
-    thresholdRatio: 0.5
-    mandatoryRatio: 0.9
-    headroomTokens: 4096
-    protectedTools: [todo_write, todo, task_update, update_plan]
+  disabled: true
+- insert:
+    - id: compaction-smart
+      name: dsh-smart-compact
+      inject: [llm, tokenMeter, tools, systemPrompt]
+      config:
+        thresholdRatio: 0.5
+        mandatoryRatio: 0.9
+        headroomTokens: 4096
+        protectedTools: [todo_write, task_update, update_plan]

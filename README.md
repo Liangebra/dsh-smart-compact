@@ -67,7 +67,7 @@ dsh plugin --profile web add "$PWD/dsh-smart-compact-web-0.4.0-rc.1.tgz"
 dsh web
 ```
 
-For a base TUI substitute its actual profile for headless. The bundle replaces the name on the compaction-basic row and preserves its enabled state. A preset-based TUI requires its own adapter. Keep the tarball accessible to pnpm.
+For a base TUI substitute its actual profile for headless. The bundle disables compaction-basic and inserts compaction-smart. Use only on base-backed profiles with the native provider enabled. A preset-based TUI requires its own adapter. Keep the tarball accessible to pnpm.
 
 ### Rollback / 回退
 
